@@ -1,0 +1,15 @@
+services:
+  archive-crop-api:
+    build: .
+    image: archive-crop-api:1.0.0
+    container_name: archive-crop-api
+    ports:
+      - "8000:8000"
+    environment:
+      ARCHIVE_DB: /data/archive.db
+    volumes:
+      - archive-data:/data
+    restart: unless-stopped
+
+volumes:
+  archive-data:
