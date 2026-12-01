@@ -162,6 +162,119 @@ def main() -> int:
     no_approval = client.post(f"/records/{hopeless['id']}/approvals")
     check("approval also refuses no-solution case", no_approval.status_code == 422)
 
+    # 10. replace the original with a padded, complete PNG export
+    with open(SAMPLE, "rb") as fh:
+        source = Image.open(fh).convert("RGB")
+    new = Image.new("RGB", (source.width + 70, source.height + 50), (255, 255, 255))
+    new.paste(source, (60, 40))
+    nb = io.BytesIO()
+    new.save(nb, format="PNG")
+
+    served_before = client.get(url).content
+    before_rgba = Image.open(io.BytesIO(served_before)).convert("RGBA")
+
+    swapped = client.put(
+        f"/records/{rid}/image",
+        files={"file": ("re-export.png", nb.getvalue(), "image/png")},
+        data={"offset_x": "60", "offset_y": "40"},
+    )
+    check("image replacement accepted (200)", swapped.status_code == 200, swapped.text)
+    body = swapped.json()
+    check("new canvas size stored", (body["width"], body["height"]) == (710, 530))
+    check(
+        "keep box translated by the offset",
+        body["keep_boxes"] == [{"x": 100, "y": 100, "w": 280, "h": 300}],
+        str(body["keep_boxes"]),
+    )
+    check(
+        "forbidden boxes translated by the offset",
+        body["forbidden_boxes"]
+        == [
+            {"x": 480, "y": 80, "w": 180, "h": 90},
+            {"x": 480, "y": 420, "w": 180, "h": 80},
+        ],
+        str(body["forbidden_boxes"]),
+    )
+    moved = body["crops"][0]
+    check(
+        "crop box translated, token and status unchanged",
+        moved["token"] == token
+        and moved["status"] == "approved"
+        and moved["box"] == {"x": 60, "y": 100, "w": 420, "h": 315},
+        str(moved),
+    )
+    check("verified crop count reported", body["verified_crops"] == 1)
+
+    served_after = client.get(url)
+    check("same public link still serves", served_after.status_code == 200)
+    after_rgba = Image.open(io.BytesIO(served_after.content)).convert("RGBA")
+    check(
+        "crop pixels are RGBA-identical after the swap",
+        after_rgba.size == before_rgba.size
+        and after_rgba.tobytes() == before_rgba.tobytes(),
+        f"{after_rgba.size} vs {before_rgba.size}",
+    )
+    record_after = client.get(f"/records/{rid}").json()
+    check(
+        "record image endpoint returns the new export",
+        Image.open(io.BytesIO(client.get(f"/records/{rid}/image").content)).size
+        == (710, 530),
+        record_after["filename"],
+    )
+    audit = client.get(f"/records/{rid}/replacements").json()
+    check(
+        "replacement audit recorded",
+        len(audit) == 1 and audit[0]["offset"] == {"x": 60, "y": 40},
+        str(audit),
+    )
+
+    # 11. a wrong offset (claiming the old image sits elsewhere) must fail and
+    #     leave image, annotations and links untouched
+    mismatched = Image.new("RGB", (720, 540), (0, 0, 0))
+    mismatched.paste(new, (10, 10))
+    mb = io.BytesIO()
+    mismatched.save(mb, format="PNG")
+    rejected = client.put(
+        f"/records/{rid}/image",
+        files={"file": ("bad.png", mb.getvalue(), "image/png")},
+        data={"offset_x": "0", "offset_y": "0"},
+    )
+    check(
+        "wrong offset refused with a reason",
+        rejected.status_code == 422
+        and rejected.json()["detail"]["code"] == "crop_pixels_changed",
+        rejected.text,
+    )
+    still = client.get(url)
+    still_rgba = Image.open(io.BytesIO(still.content)).convert("RGBA")
+    check(
+        "refused replacement left the crop untouched",
+        still.status_code == 200 and still_rgba.tobytes() == before_rgba.tobytes(),
+    )
+    still_record = client.get(f"/records/{rid}").json()
+    check(
+        "refused replacement left image and boxes untouched",
+        (still_record["width"], still_record["height"]) == (710, 530)
+        and still_record["keep_boxes"] == body["keep_boxes"]
+        and len(client.get(f"/records/{rid}/replacements").json()) == 1,
+    )
+
+    # 12. an approval issued after the swap uses the translated coordinates
+    later = client.post(f"/records/{rid}/approvals")
+    check("approval after swap uses new coordinates", later.status_code == 200, later.text)
+    later_crop = later.json()["crop"]
+    check(
+        "post-swap approval framed within the new canvas",
+        later_crop["box"]["x"] + later_crop["box"]["w"] <= 710
+        and later_crop["box"]["y"] + later_crop["box"]["h"] <= 530,
+        str(later_crop["box"]),
+    )
+    check(
+        "post-swap approval and old token both serve",
+        client.get(later_crop["url"]).status_code == 200
+        and client.get(url).status_code == 200,
+    )
+
     print(f"\n{len(passed)} passed, {len(failed)} failed")
     return 1 if failed else 0
 

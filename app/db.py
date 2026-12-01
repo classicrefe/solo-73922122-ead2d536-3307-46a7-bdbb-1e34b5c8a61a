@@ -9,18 +9,25 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
+
+# How long a connection waits for another writer before failing. The image
+# replacement validates its plan outside the write lock, then takes the lock
+# only for the final, short compare-and-swap commit.
+BUSY_TIMEOUT_MS = 15_000
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS records (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    filename   TEXT    NOT NULL,
-    width      INTEGER NOT NULL,
-    height     INTEGER NOT NULL,
-    image      BLOB    NOT NULL,
-    created_at TEXT    NOT NULL
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename         TEXT    NOT NULL,
+    width            INTEGER NOT NULL,
+    height           INTEGER NOT NULL,
+    image            BLOB    NOT NULL,
+    created_at       TEXT    NOT NULL,
+    image_updated_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS keep_boxes (
@@ -56,9 +63,26 @@ CREATE TABLE IF NOT EXISTS crops (
     revoke_reason TEXT
 );
 
+CREATE TABLE IF NOT EXISTS image_replacements (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    record_id        INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+    old_image_sha256 TEXT    NOT NULL,
+    new_image_sha256 TEXT    NOT NULL,
+    old_width        INTEGER NOT NULL,
+    old_height       INTEGER NOT NULL,
+    new_width        INTEGER NOT NULL,
+    new_height       INTEGER NOT NULL,
+    offset_x         INTEGER NOT NULL,
+    offset_y         INTEGER NOT NULL,
+    verified_crops   INTEGER NOT NULL,
+    plan_json        TEXT    NOT NULL,
+    created_at       TEXT    NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_keep_record      ON keep_boxes(record_id);
 CREATE INDEX IF NOT EXISTS idx_forbidden_record ON forbidden_boxes(record_id);
 CREATE INDEX IF NOT EXISTS idx_crops_record     ON crops(record_id);
+CREATE INDEX IF NOT EXISTS idx_replace_record   ON image_replacements(record_id);
 """
 
 MAX_FORBIDDEN_BOXES = 20
@@ -78,18 +102,61 @@ class Database:
         self.init()
 
     def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path)
+        conn = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_MS / 1000)
         conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Yield a connection inside a ``BEGIN IMMEDIATE`` write transaction.
+
+        The write lock is taken up front, so checks made inside the block are
+        still true when the block commits. Any exception rolls everything back.
+        """
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def read_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Yield a connection inside a read-only transaction (WAL snapshot).
+
+        All reads in the block see one consistent database state.
+        """
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN")
+            yield conn
+        finally:
+            conn.close()
 
     def init(self) -> None:
         conn = self.connect()
         try:
+            if self.path != ":memory:":
+                # WAL lets the pixel comparison read a stable snapshot while
+                # archivist edits and approvals commit concurrently.
+                conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
+            self._migrate(conn)
             conn.commit()
         finally:
             conn.close()
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        """Bring databases created by older versions up to the current schema."""
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(records)")}
+        if "image_updated_at" not in columns:
+            conn.execute("ALTER TABLE records ADD COLUMN image_updated_at TEXT")
 
     # -- records -----------------------------------------------------------
 
@@ -121,7 +188,10 @@ class Database:
 
     def list_records(self, conn: sqlite3.Connection) -> list[sqlite3.Row]:
         return list(
-            conn.execute("SELECT id, filename, width, height, created_at FROM records ORDER BY id")
+            conn.execute(
+                "SELECT id, filename, width, height, created_at, image_updated_at"
+                " FROM records ORDER BY id"
+            )
         )
 
     # -- boxes -------------------------------------------------------------
@@ -161,6 +231,73 @@ class Database:
             )
         )
 
+    # -- image replacement -------------------------------------------------
+
+    def update_record_image(
+        self,
+        conn: sqlite3.Connection,
+        record_id: int,
+        *,
+        image: bytes,
+        width: int,
+        height: int,
+    ) -> None:
+        conn.execute(
+            "UPDATE records SET image = ?, width = ?, height = ?,"
+            " image_updated_at = ? WHERE id = ?",
+            (image, width, height, utc_now(), record_id),
+        )
+
+    def insert_replacement(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        record_id: int,
+        old_image_sha256: str,
+        new_image_sha256: str,
+        old_width: int,
+        old_height: int,
+        new_width: int,
+        new_height: int,
+        offset_x: int,
+        offset_y: int,
+        verified_crops: int,
+        plan_json: str,
+    ) -> int:
+        cur = conn.execute(
+            "INSERT INTO image_replacements (record_id, old_image_sha256,"
+            " new_image_sha256, old_width, old_height, new_width, new_height,"
+            " offset_x, offset_y, verified_crops, plan_json, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                record_id,
+                old_image_sha256,
+                new_image_sha256,
+                old_width,
+                old_height,
+                new_width,
+                new_height,
+                offset_x,
+                offset_y,
+                verified_crops,
+                plan_json,
+                utc_now(),
+            ),
+        )
+        return int(cur.lastrowid)
+
+    def list_replacements(
+        self, conn: sqlite3.Connection, record_id: int | None = None
+    ) -> list[sqlite3.Row]:
+        if record_id is None:
+            return list(conn.execute("SELECT * FROM image_replacements ORDER BY id"))
+        return list(
+            conn.execute(
+                "SELECT * FROM image_replacements WHERE record_id = ? ORDER BY id",
+                (record_id,),
+            )
+        )
+
     # -- crops -------------------------------------------------------------
 
     def insert_crop(
@@ -193,6 +330,14 @@ class Database:
             conn.execute(
                 "SELECT * FROM crops WHERE record_id = ? ORDER BY id", (record_id,)
             )
+        )
+
+    def update_crop_box(
+        self, conn: sqlite3.Connection, crop_id: int, box: dict[str, int]
+    ) -> None:
+        conn.execute(
+            "UPDATE crops SET x = ?, y = ?, w = ?, h = ? WHERE id = ?",
+            (box["x"], box["y"], box["w"], box["h"], crop_id),
         )
 
     def revoke_crop(

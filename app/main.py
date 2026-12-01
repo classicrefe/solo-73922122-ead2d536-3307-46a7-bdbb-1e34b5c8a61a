@@ -13,8 +13,10 @@ from typing import Any
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from . import db as database
+from . import replacement
 from .geometry import (
     crop_compliance,
     explain_no_solution,
@@ -46,6 +48,12 @@ app = FastAPI(
         "current rules) and receives a public link. Box edits immediately "
         "stop non-compliant crops; a reverted crop stays stopped until it is "
         "approved again."
+        "\n\n"
+        "A complete re-export of the same original can replace the stored"
+        " PNG with PUT /records/{id}/image: every keep box, forbidden box and"
+        " crop (approved or stopped) moves by the supplied offset, and every"
+        " existing crop must stay pixel-identical in RGBA. The swap is one"
+        " transaction and fails without changing anything otherwise."
     ),
     lifespan=lifespan,
 )
@@ -62,6 +70,10 @@ def get_db(request: Request) -> database.Database:
 
 def err_422(code: str, message: str) -> HTTPException:
     return HTTPException(status_code=422, detail={"code": code, "message": message})
+
+
+def err_http(status_code: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=status_code, detail={"code": code, "message": message})
 
 
 def must_get_record(db: database.Database, conn, record_id: int):
@@ -134,16 +146,18 @@ def serialize_crop(row) -> dict[str, Any]:
 def serialize_record(db: database.Database, conn, row) -> dict[str, Any]:
     record_id = row["id"]
     keeps, forbiddens = current_boxes(db, conn, record_id)
-    return {
+    body = {
         "id": record_id,
         "filename": row["filename"],
         "width": row["width"],
         "height": row["height"],
         "created_at": row["created_at"],
+        "image_updated_at": row["image_updated_at"],
         "keep_boxes": keeps,
         "forbidden_boxes": forbiddens,
         "crops": [serialize_crop(c) for c in db.list_crops(conn, record_id)],
     }
+    return body
 
 
 # --------------------------------------------------------------------------
@@ -179,8 +193,7 @@ async def create_record(
     validate_group(keeps, width, height, "keep")
     validate_group(forbiddens, width, height, "forbidden")
 
-    conn = db.connect()
-    try:
+    with db.transaction() as conn:
         record_id = db.insert_record(
             conn,
             filename=file.filename or "upload.png",
@@ -190,7 +203,8 @@ async def create_record(
             keep_boxes=keeps,
             forbidden_boxes=forbiddens,
         )
-        conn.commit()
+    conn = db.connect()
+    try:
         return serialize_record(db, conn, db.get_record(conn, record_id))
     finally:
         conn.close()
@@ -243,21 +257,21 @@ def replace_box_group(
         raise HTTPException(
             status_code=404, detail="box group must be 'keep' or 'forbidden'"
         )
-    conn = db.connect()
-    try:
+    boxes = [box.model_dump() for box in payload.boxes]
+    with db.transaction() as conn:
         record = must_get_record(db, conn, record_id)
-        boxes = [box.model_dump() for box in payload.boxes]
         validate_group(boxes, record["width"], record["height"], kind)
 
         db.replace_boxes(conn, record_id, kind, boxes)
         revoked_tokens = recheck_and_revoke(db, conn, record_id)
-        conn.commit()
 
+    conn = db.connect()
+    try:
         body = serialize_record(db, conn, db.get_record(conn, record_id))
-        body["revoked_crop_tokens"] = revoked_tokens
-        return body
     finally:
         conn.close()
+    body["revoked_crop_tokens"] = revoked_tokens
+    return body
 
 
 # --------------------------------------------------------------------------
@@ -299,8 +313,11 @@ def approve_crop(
     payload: ApprovalRequest | None = None,
     db: database.Database = Depends(get_db),
 ):
-    conn = db.connect()
-    try:
+    # Read the record, boxes and crops under the write lock so the approval
+    # is checked against exactly the state it commits into. An image
+    # replacement either happened before this read (its coordinates are used)
+    # or waits for this approval and includes the new crop in its comparison.
+    with db.transaction() as conn:
         record = must_get_record(db, conn, record_id)
         keeps, forbiddens = current_boxes(db, conn, record_id)
 
@@ -333,7 +350,6 @@ def approve_crop(
             if existing["status"] == "approved":
                 return {"outcome": "already_approved", "crop": serialize_crop(existing)}
             db.reactivate_crop(conn, existing["id"])
-            conn.commit()
             return {
                 "outcome": "reactivated",
                 "crop": serialize_crop(db.get_crop_by_token(conn, existing["token"])),
@@ -343,15 +359,12 @@ def approve_crop(
         while db.get_crop_by_token(conn, token) is not None:
             token = secrets.token_urlsafe(16)
         crop_id = db.insert_crop(conn, record_id, box, token)
-        conn.commit()
         return {
             "outcome": "created",
             "crop": serialize_crop(
                 conn.execute("SELECT * FROM crops WHERE id = ?", (crop_id,)).fetchone()
             ),
         }
-    finally:
-        conn.close()
 
 
 @app.get("/records/{record_id}/crops", tags=["crops"])
@@ -360,6 +373,83 @@ def list_record_crops(record_id: int, db: database.Database = Depends(get_db)):
     try:
         must_get_record(db, conn, record_id)
         return [serialize_crop(c) for c in db.list_crops(conn, record_id)]
+    finally:
+        conn.close()
+
+
+@app.put("/records/{record_id}/image", tags=["records"])
+async def replace_record_image(
+    record_id: int,
+    file: UploadFile = File(..., description="Complete PNG export of the same original"),
+    offset_x: int = Form(..., ge=0, description="Old image left edge in the new PNG"),
+    offset_y: int = Form(..., ge=0, description="Old image top edge in the new PNG"),
+    db: database.Database = Depends(get_db),
+):
+    """Replace the original with a complete PNG export of the same image.
+
+    ``offset_x``/``offset_y`` give the old image's top-left corner in the new
+    PNG. Keep boxes, forbidden boxes and every crop (approved, revoked or
+    simply issued) move by the same offset. Any rectangle leaving the new
+    canvas, or any crop that would not be pixel-identical in RGBA, rejects the
+    request. On success the original and all coordinates switch together;
+    tokens and supply status stay as they are.
+    """
+    data = await file.read()
+    try:
+        # Run the snapshot + pixel comparison off the event loop so a slow
+        # comparison never blocks concurrent box edits or approvals.
+        plan = await run_in_threadpool(
+            replacement.prepare, db, record_id, data, offset_x, offset_y
+        )
+        result = await run_in_threadpool(replacement.apply, db, plan)
+    except replacement.ReplacementError as exc:
+        raise err_http(exc.status_code, exc.code, exc.message) from exc
+
+    conn = db.connect()
+    try:
+        record = must_get_record(db, conn, record_id)
+        body = serialize_record(db, conn, record)
+    finally:
+        conn.close()
+    body.update(
+        {
+            "outcome": "replaced",
+            "offset": {"x": result.offset_x, "y": result.offset_y},
+            "old_image": {
+                "width": result.old_width,
+                "height": result.old_height,
+                "sha256": result.old_sha256,
+            },
+            "new_image": {
+                "width": result.new_width,
+                "height": result.new_height,
+                "sha256": result.new_sha256,
+            },
+            "verified_crops": result.verified_crops,
+        }
+    )
+    return body
+
+
+@app.get("/records/{record_id}/replacements", tags=["records"])
+def list_image_replacements(record_id: int, db: database.Database = Depends(get_db)):
+    """Audit trail of completed image replacements for a record."""
+    conn = db.connect()
+    try:
+        must_get_record(db, conn, record_id)
+        return [
+            {
+                "id": row["id"],
+                "old_image_sha256": row["old_image_sha256"],
+                "new_image_sha256": row["new_image_sha256"],
+                "old_size": [row["old_width"], row["old_height"]],
+                "new_size": [row["new_width"], row["new_height"]],
+                "offset": {"x": row["offset_x"], "y": row["offset_y"]},
+                "verified_crops": row["verified_crops"],
+                "created_at": row["created_at"],
+            }
+            for row in db.list_replacements(conn, record_id)
+        ]
     finally:
         conn.close()
 
@@ -381,8 +471,11 @@ def list_all_crops(db: database.Database = Depends(get_db)):
 
 @app.get("/public/crops/{token}", tags=["public"])
 def serve_public_crop(token: str, db: database.Database = Depends(get_db)):
-    conn = db.connect()
-    try:
+    # Read the crop, the record image and the current boxes from one snapshot.
+    # An image replacement commits image and all coordinates in one write
+    # transaction, so a reader sees either the complete old or the complete
+    # new set of data, never a mixture.
+    with db.read_transaction() as conn:
         crop = db.get_crop_by_token(conn, token)
         if crop is None:
             raise HTTPException(status_code=404, detail="crop not found")
@@ -394,28 +487,33 @@ def serve_public_crop(token: str, db: database.Database = Depends(get_db)):
 
         record = db.get_record(conn, crop["record_id"])
         keeps, forbiddens = current_boxes(db, conn, crop["record_id"])
-        ok, reason = crop_compliance(
-            record["width"],
-            record["height"],
-            database.crop_box(crop),
-            keeps,
-            forbiddens,
-        )
-        if not ok:
-            # Defense in depth: never serve a crop that fails the current
-            # rules, even if a revocation event was missed.
+        image_bytes = bytes(record["image"])
+        crop_box = database.crop_box(crop)
+
+    ok, reason = crop_compliance(
+        record["width"],
+        record["height"],
+        crop_box,
+        keeps,
+        forbiddens,
+    )
+    if not ok:
+        # Defense in depth: never serve a crop that fails the current
+        # rules, even if a revocation event was missed.
+        conn = db.connect()
+        try:
             db.revoke_crop(conn, crop["id"], reason or "no longer compliant")
             conn.commit()
-            raise HTTPException(
-                status_code=404,
-                detail="crop supply is stopped; re-approval is required",
-            )
-
-        png = crop_to_png(record["image"], database.crop_box(crop))
-        return Response(
-            content=png,
-            media_type="image/png",
-            headers={"Cache-Control": "no-store"},
+        finally:
+            conn.close()
+        raise HTTPException(
+            status_code=404,
+            detail="crop supply is stopped; re-approval is required",
         )
-    finally:
-        conn.close()
+
+    png = crop_to_png(image_bytes, crop_box)
+    return Response(
+        content=png,
+        media_type="image/png",
+        headers={"Cache-Control": "no-store"},
+    )
